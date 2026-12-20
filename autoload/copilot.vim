@@ -169,10 +169,14 @@ function! copilot#Complete(...) abort
           \ 'position': copilot#util#AppendPosition(),
           \ 'formattingOptions': {'insertSpaces': &expandtab ? v:true : v:false, 'tabSize': shiftwidth()},
           \ 'context': {'triggerKind': s:inline_automatic}}
-    let b:_copilot = {
+    let state = {
           \ 'target': target,
           \ 'params': params,
           \ 'first': copilot#Request('textDocument/inlineCompletion', params)}
+    if exists('b:_copilot.partial') && !empty(copilot#GetDisplayedSuggestion().text)
+      let state.partial = b:_copilot.partial
+    endif
+    let b:_copilot = state
     let g:_copilot_last = b:_copilot
   endif
   let completion = b:_copilot.first
@@ -190,10 +194,34 @@ function! s:HideDuringCompletion() abort
   return get(g:, 'copilot_hide_during_completion', 1)
 endfunction
 
+function! s:TextBeforeCursor(item) abort
+  let lines = getline(a:item.range.start.line + 1, line('.'))
+  let lines[-1] = strpart(lines[-1], 0, col('.') - 1)
+  return join(lines, "\n")
+endfunction
+
+function! s:PartialSuggestion(partial) abort
+  let empty = ['', 0, '', {}]
+  let item = a:partial.item
+  if line('.') < item.range.start.line + 1
+    return empty
+  endif
+  let typed = s:TextBeforeCursor(item)
+  let suffix = strpart(getline('.'), col('.') - 1, len(a:partial.deleteChars))
+  if typed !=# strpart(a:partial.text, 0, len(typed)) || suffix !=# a:partial.deleteChars
+    return empty
+  endif
+  return [strpart(a:partial.text, len(typed)), 0, suffix, item]
+endfunction
+
 function! s:SuggestionTextWithAdjustments() abort
   let empty = ['', 0, '', {}]
   try
-    if mode() !~# '^[iR]' || (s:HideDuringCompletion() && pumvisible()) || !exists('b:_copilot.suggestions')
+    if mode() !~# '^[iR]' || (s:HideDuringCompletion() && pumvisible())
+      return empty
+    elseif exists('b:_copilot.partial')
+      return s:PartialSuggestion(b:_copilot.partial)
+    elseif !exists('b:_copilot.suggestions')
       return empty
     endif
     let choice = get(b:_copilot.suggestions, b:_copilot.choice, {})
@@ -257,7 +285,9 @@ function! s:GetSuggestionsCyclingCallback(context, result) abort
 endfunction
 
 function! s:GetSuggestionsCycling(callback) abort
-  if exists('b:_copilot.cycling_callbacks')
+  if exists('b:_copilot.partial')
+    return copilot#Suggest()
+  elseif exists('b:_copilot.cycling_callbacks')
     call add(b:_copilot.cycling_callbacks, a:callback)
   elseif exists('b:_copilot.cycling')
     call a:callback(b:_copilot)
@@ -374,6 +404,9 @@ endfunction
 function! s:HandleTriggerResult(state, result) abort
   let a:state.suggestions = type(a:result) == type([]) ? a:result : get(empty(a:result) ? {} : a:result, 'items', [])
   let a:state.choice = 0
+  if !empty(a:state.suggestions)
+    unlet! a:state.partial
+  endif
   if get(b:, '_copilot') is# a:state
     call s:UpdatePreview()
   endif
@@ -480,10 +513,21 @@ function! copilot#TextQueuedForInsertion() abort
   endtry
 endfunction
 
+function! s:KeepPartialPreview(suggestion, typed, delete_chars) abort
+  call copilot#client#Cancel(get(b:_copilot, 'first', {}))
+  call copilot#client#Cancel(get(b:_copilot, 'cycling', {}))
+  let prefix = strpart(a:typed, 0, len(a:typed) - a:suggestion.outdentSize)
+  let suffix = strpart(a:suggestion.deleteChars, len(a:delete_chars))
+  " A fresh state keeps late replies from replacing the remaining text.
+  let b:_copilot = {'partial': {
+        \ 'item': a:suggestion.item,
+        \ 'text': prefix . a:suggestion.text,
+        \ 'deleteChars': suffix}}
+endfunction
+
 function! copilot#Accept(...) abort
   let s = copilot#GetDisplayedSuggestion()
   if !empty(s.text)
-    unlet! b:_copilot
     let text = ''
     if a:0 > 1
       let text = substitute(matchstr(s.text, "\n*" . '\%(' . a:2 .'\)'), "\n*$", '', '')
@@ -498,15 +542,21 @@ function! copilot#Accept(...) abort
       let delete_chars = substitute(delete_chars, '.$', '', '')
       let idx = strridx(leftover, matchstr(delete_chars, '.$'), idx - 1)
     endwhile
-    if text ==# s.text && has_key(s.item, 'command')
+    let typed = s:TextBeforeCursor(s.item)
+    let accepted_all = empty(leftover)
+    if accepted_all && has_key(s.item, 'command')
       call copilot#Request('workspace/executeCommand', s.item.command)
     else
-      let line_text = strpart(getline('.'), 0, col('.') - 1) . text
       call copilot#Notify('textDocument/didPartiallyAcceptCompletion', {
             \ 'item': s.item,
-            \ 'acceptedLength': copilot#util#UTF16Width(line_text) - s.item.range.start.character})
+            \ 'acceptedLength': copilot#util#UTF16Width(typed . text) - s.item.range.start.character})
     endif
-    call s:ClearPreview()
+    if accepted_all
+      unlet! b:_copilot
+      call s:ClearPreview()
+    else
+      call s:KeepPartialPreview(s, typed, delete_chars)
+    endif
     let s:suggestion_text = text
     let recall = text =~# "\n" ? "\<C-R>\<C-O>=" : "\<C-R>\<C-R>="
     return repeat("\<Left>\<Del>", s.outdentSize) . repeat("\<Del>", strchars(delete_chars)) .
