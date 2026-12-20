@@ -441,7 +441,7 @@ function! s:NvimAttach(bufnr) dict abort
     return {'uri': '', 'version': 0}
   endif
   call luaeval('pcall(vim.lsp.buf_attach_client, _A[1], _A[2])', [a:bufnr, self.id])
-  return luaeval('{uri = vim.uri_from_bufnr(_A), version = vim.lsp.util.buf_versions[_A]}', a:bufnr)
+  return luaeval('{uri = vim.uri.from_buf(_A), version = vim.lsp.util.buf_versions[_A]}', a:bufnr)
 endfunction
 
 function! s:NvimIsAttached(bufnr) dict abort
